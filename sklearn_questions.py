@@ -58,8 +58,9 @@ from sklearn.base import ClassifierMixin
 from sklearn.model_selection import BaseCrossValidator
 
 from sklearn.utils.validation import check_is_fitted
-from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.validation import validate_data
 from sklearn.utils.multiclass import check_classification_targets
+from sklearn.metrics.pairwise import pairwise_distances
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -83,11 +84,17 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
-        X, y = self._validate_data(X, y)
+        # Validate input data. We pass 'self' to ensure compatibility checks.
+        X, y = validate_data(self, X=X, y=y)
+
+        # Ensure the target is a classification target (not regression)
         check_classification_targets(y)
-        self.X_train_ = X
-        self.y_train_ = y
+
+        # Store the training data
+        self.X_ = X
+        self.y_ = y
         self.classes_ = np.unique(y)
+
         return self
 
     def predict(self, X):
@@ -104,24 +111,22 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
             Predicted class labels for each test data sample.
         """
         check_is_fitted(self)
-        X = self._validate_data(X, reset=False)
-        # Compute distances between test samples and training samples
-        distances = pairwise_distances(X, self.X_train_)
-        # Find indices of k nearest neighbors for each test sample
-        k_nearest_indices = np.argsort(distances, axis=1)[
-            :, : self.n_neighbors
-        ]
-        # Get the labels of k nearest neighbors
-        k_nearest_labels = self.y_train_[k_nearest_indices]
-        # Predict by majority vote for each test sample
-        if self.n_neighbors == 1:
-            return k_nearest_labels.ravel()
-        # Majority vote for each test sample
-        y_pred = np.empty(X.shape[0], dtype=self.classes_.dtype)
-        for i, labels in enumerate(k_nearest_labels):
-            # Count occurrences of each unique label
-            unique_labels, counts = np.unique(labels, return_counts=True)
-            y_pred[i] = unique_labels[counts.argmax()]
+        X = validate_data(self, X=X, reset=False)
+
+        # Compute pairwise distances between test points and training points
+        dist = pairwise_distances(X, self.X_)
+
+        # Find the indices of the 'n_neighbors' nearest points
+        neigh_ind = np.argsort(dist, axis=1)[:, : self.n_neighbors]
+        neigh_labels = self.y_[neigh_ind]
+
+        # Predict the label by majority vote
+        y_pred = np.empty(X.shape[0], dtype=self.y_.dtype)
+        for i, row in enumerate(neigh_labels):
+            # Find the most frequent label in the neighbors
+            values, counts = np.unique(row, return_counts=True)
+            y_pred[i] = values[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
@@ -135,13 +140,16 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
             target values.
 
         Returns
-        ----------
+        -------
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
+        check_is_fitted(self)
+        X, y = validate_data(self, X=X, y=y, reset=False)
+
+        # Calculate accuracy
         y_pred = self.predict(X)
-        accuracy = np.mean(y_pred == y)
-        return accuracy
+        return np.mean(y_pred == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -181,15 +189,23 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
+        # Get the date column
         if self.time_col == "index":
-            X = X.copy()
-            X = X.reset_index()
-        if not pd.api.types.is_datetime64_any_dtype(X[self.time_col]):
-            raise ValueError("datetime")
-        n_splits = X[self.time_col].dt.to_period("M").nunique() - 1
-        return n_splits
+            dates = X.index
+        else:
+            dates = X[self.time_col]
 
-    def split(self, X, y, groups=None):
+        # Get unique months
+        dates = pd.to_datetime(dates)
+        if isinstance(dates, pd.Series):
+            unique_months = dates.dt.to_period("M").unique()
+        else:
+            unique_months = dates.to_period("M").unique()
+
+        # We need at least 2 consecutive months to have 1 split
+        return max(0, len(unique_months) - 1)
+
+    def split(self, X, y=None, groups=None):
         """Generate indices to split data into training and test set.
 
         Parameters
@@ -209,18 +225,38 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
-        if self.time_col == "index":
-            X = X.copy()
-            X = X.reset_index()
-        if not pd.api.types.is_datetime64_any_dtype(X[self.time_col]):
-            raise ValueError("datetime")
-        periods = X[self.time_col].dt.to_period("M")
-        unique_months = sorted(periods.unique())
+        X = pd.DataFrame(X)
 
+        # Retrieve the date column/index
+        if self.time_col == "index":
+            dates = X.index
+        else:
+            if self.time_col not in X.columns:
+                raise ValueError(f"Column {self.time_col} not found in X")
+            dates = X[self.time_col]
+
+        # Validate that the data is datetime-like
+        is_dt_index = isinstance(dates, pd.DatetimeIndex)
+        is_dt_col = pd.api.types.is_datetime64_any_dtype(dates)
+        if not is_dt_index and not is_dt_col:
+            raise ValueError("The column must be of datetime type.")
+
+        # Convert to periods (Month)
+        dates = pd.to_datetime(dates)
+        if isinstance(dates, pd.Series):
+            periods = dates.dt.to_period("M")
+        else:
+            periods = dates.to_period("M")
+
+        unique_periods = sorted(periods.unique())
         n_splits = self.get_n_splits(X, y, groups)
+
+        # Generate splits for consecutive months
         for i in range(n_splits):
-            train_month = unique_months[i]
-            test_month = unique_months[i + 1]
-            idx_train = np.where(periods == train_month)[0]
-            idx_test = np.where(periods == test_month)[0]
-            yield (idx_train, idx_test)
+            train_period = unique_periods[i]
+            test_period = unique_periods[i + 1]
+
+            idx_train = np.where(periods == train_period)[0]
+            idx_test = np.where(periods == test_period)[0]
+
+            yield idx_train, idx_test
